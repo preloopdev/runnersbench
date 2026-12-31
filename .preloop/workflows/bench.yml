@@ -1,0 +1,113 @@
+name: Overnight bench
+on:
+  push:
+    branches: [overnight/bench]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  bench:
+    name: bench preloop 4vcpu rep ${{ matrix.rep }}
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3]
+    env:
+      CACHE_KEY: bench-${{ github.run_id }}-${{ github.run_attempt }}-preloop-runners-ubuntu-24.04-4vcpu-16gb-${{ matrix.rep }}
+      BENCH_ONLY: apt_install,compile_redis,posthog_lint,posthog_typecheck,zod_test,cache
+      RUNNER_SPEC: '{"provider":"preloop","name":"Preloop","label":"preloop-ubuntu-24.04-4vcpu-16gb","arch":"x64","rep":${{ matrix.rep }}}'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - name: Generate cache data
+        continue-on-error: true
+        run: |
+          echo "CACHE_DIR=$RUNNER_TEMP/cache-bench" >> "$GITHUB_ENV"
+          python bench/cache.py generate "$RUNNER_TEMP/cache-bench"
+      - name: Cache save
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Clear cache data
+        continue-on-error: true
+        run: python bench/cache.py saved "$CACHE_DIR"
+      - name: Cache restore
+        id: restore
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CACHE_DIR }}
+          key: ${{ env.CACHE_KEY }}
+      - name: Check restored data
+        continue-on-error: true
+        run: python bench/cache.py restored "$CACHE_DIR" "${{ steps.restore.outputs.cache-hit }}"
+      - name: Benchmark
+        run: python bench/run.py --output "$RUNNER_TEMP/result.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.rep }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+  docker-cold:
+    name: docker cold rep ${{ matrix.rep }}
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3]
+    env:
+      DOCKER_SCOPE: docker-${{ github.run_id }}-${{ github.run_attempt }}-preloop-runners-ubuntu-24.04-4vcpu-16gb-${{ matrix.rep }}
+      BENCH_SLUG: preloop-runners-ubuntu-24.04-4vcpu-16gb
+      BENCH_REP: ${{ matrix.rep }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Expose the Actions cache to Docker
+        uses: crazy-max/ghaction-github-runtime@v4
+      - name: Cold build
+        continue-on-error: true
+        run: python bench/docker.py cold "$DOCKER_SCOPE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-cold-${{ matrix.rep }}
+          path: ${{ runner.temp }}/docker-cold.json
+  docker-cached:
+    name: docker cached rep ${{ matrix.rep }}
+    needs: docker-cold
+    if: ${{ !cancelled() }}
+    runs-on: preloop-ubuntu-24.04-4vcpu-16gb
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3]
+    env:
+      DOCKER_SCOPE: docker-${{ github.run_id }}-${{ github.run_attempt }}-preloop-runners-ubuntu-24.04-4vcpu-16gb-${{ matrix.rep }}
+      BENCH_SLUG: preloop-runners-ubuntu-24.04-4vcpu-16gb
+      BENCH_REP: ${{ matrix.rep }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Expose the Actions cache to Docker
+        uses: crazy-max/ghaction-github-runtime@v4
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: docker-cold-${{ matrix.rep }}
+          path: ${{ runner.temp }}/cold
+      - name: Cached build
+        run: python bench/docker.py cached "$DOCKER_SCOPE" "$RUNNER_TEMP/cold/docker-cold.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: docker-${{ matrix.rep }}
+          path: ${{ runner.temp }}/docker.json
